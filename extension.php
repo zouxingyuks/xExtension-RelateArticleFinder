@@ -17,7 +17,12 @@ class RelateArticleFinderExtension extends Minz_Extension
 
     public function init(): void
     {
-        // Hooks, controller, assets, i18n registered in Phase 7
+        $this->registerTranslates();
+        $this->registerHook('entry_before_display', [$this, 'injectRelatedArticles']);
+        $this->registerHook('freshrss_user_maintenance', [$this, 'maintenanceHook']);
+        $this->registerController('RelateArticleFinder');
+        $this->registerCss($this->getFileUrl('static/style.css', 'css'));
+        $this->registerJs($this->getFileUrl('static/script.js', 'js'));
     }
 
     public function install(): bool
@@ -33,7 +38,28 @@ class RelateArticleFinderExtension extends Minz_Extension
 
     public function handleConfigureAction(): void
     {
-        // Configuration read/write implemented in Phase 5
+        $this->registerTranslates();
+
+        if (!Minz_Request::isPost()) {
+            return;
+        }
+
+        $conf = FreshRSS_Context::$user_conf;
+
+        $newModel = Minz_Request::param('RelateArticleFinder_model', '');
+        $oldModel = $conf->attributeString('RelateArticleFinder_model', '');
+
+        $conf->_attribute('RelateArticleFinder_apiBaseUrl', Minz_Request::param('RelateArticleFinder_apiBaseUrl', 'https://api.openai.com'));
+        $conf->_attribute('RelateArticleFinder_apiKey',     Minz_Request::param('RelateArticleFinder_apiKey', ''));
+        $conf->_attribute('RelateArticleFinder_model',      $newModel);
+        $conf->_attribute('RelateArticleFinder_batchSize',  (int)Minz_Request::param('RelateArticleFinder_batchSize', 50));
+        $conf->_attribute('RelateArticleFinder_recommendCount', (int)Minz_Request::param('RelateArticleFinder_recommendCount', 5));
+        $conf->save();
+
+        // If model changed, invalidate all stored embeddings and recommendations
+        if ($newModel !== $oldModel && !empty($oldModel)) {
+            $this->clearAllEmbeddingsAndRecommendations();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -397,4 +423,28 @@ class RelateArticleFinderExtension extends Minz_Extension
              . '<ul class="relate-article-finder__list">' . $items . '</ul>'
              . '</div>';
     }
+
+    // -------------------------------------------------------------------------
+    // Maintenance hook (Phase 7)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Called by FreshRSS user maintenance cron.
+     * Cleans up orphaned embeddings/recommendations for deleted entries.
+     */
+    public function maintenanceHook(): void
+    {
+        $apiKey = FreshRSS_Context::$user_conf->attributeString('RelateArticleFinder_apiKey', '');
+        if (empty($apiKey)) {
+            return;
+        }
+        $entryDAO      = FreshRSS_Factory::createEntryDao();
+        $entries       = $entryDAO->listWhere('e', '', FreshRSS_Entry::STATE_ALL, 'DESC', 10000);
+        $activeIds     = [];
+        foreach ($entries as $entry) {
+            $activeIds[] = (int)$entry->id();
+        }
+        $this->cleanupOrphans($activeIds);
+    }
+
 }
