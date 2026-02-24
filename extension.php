@@ -1,0 +1,400 @@
+<?php
+
+/**
+ * RelateArticleFinder FreshRSS Extension
+ *
+ * Finds and displays related articles using OpenAI-compatible embedding API
+ * with local SQLite storage.
+ */
+class RelateArticleFinderExtension extends Minz_Extension
+{
+    /** @var PDO|null */
+    private $db = null;
+
+    // -------------------------------------------------------------------------
+    // Lifecycle
+    // -------------------------------------------------------------------------
+
+    public function init(): void
+    {
+        // Hooks, controller, assets, i18n registered in Phase 7
+    }
+
+    public function install(): bool
+    {
+        return true;
+    }
+
+    public function uninstall(): bool
+    {
+        $this->deleteDatabase();
+        return true;
+    }
+
+    public function handleConfigureAction(): void
+    {
+        // Configuration read/write implemented in Phase 5
+    }
+
+    // -------------------------------------------------------------------------
+    // Database helpers (Phase 2)
+    // -------------------------------------------------------------------------
+
+    private function getDb(): PDO
+    {
+        if ($this->db === null) {
+            $path = $this->getExtensionUserPath() . '/RelateArticleFinder.sqlite';
+            $this->db = new PDO('sqlite:' . $path);
+            $this->db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            $this->db->exec('PRAGMA journal_mode=WAL');
+            $this->initSchema();
+        }
+        return $this->db;
+    }
+
+    private function initSchema(): void
+    {
+        $this->db->exec('
+            CREATE TABLE IF NOT EXISTS embeddings (
+                entry_id   INTEGER PRIMARY KEY,
+                content_hash TEXT NOT NULL,
+                model_name   TEXT NOT NULL,
+                embedding    TEXT NOT NULL,
+                updated_at   INTEGER NOT NULL
+            )
+        ');
+        $this->db->exec('
+            CREATE TABLE IF NOT EXISTS recommendations (
+                entry_id         INTEGER NOT NULL,
+                related_entry_id INTEGER NOT NULL,
+                score            REAL NOT NULL,
+                PRIMARY KEY (entry_id, related_entry_id)
+            )
+        ');
+    }
+
+    private function deleteDatabase(): void
+    {
+        $path = $this->getExtensionUserPath() . '/RelateArticleFinder.sqlite';
+        if (file_exists($path)) {
+            unlink($path);
+        }
+    }
+
+    public function saveEmbedding(int $entryId, string $contentHash, string $modelName, string $embeddingJson): void
+    {
+        $db = $this->getDb();
+        $stmt = $db->prepare('
+            INSERT INTO embeddings (entry_id, content_hash, model_name, embedding, updated_at)
+            VALUES (:entry_id, :content_hash, :model_name, :embedding, :updated_at)
+            ON CONFLICT(entry_id) DO UPDATE SET
+                content_hash = excluded.content_hash,
+                model_name   = excluded.model_name,
+                embedding    = excluded.embedding,
+                updated_at   = excluded.updated_at
+        ');
+        $stmt->execute([
+            ':entry_id'     => $entryId,
+            ':content_hash' => $contentHash,
+            ':model_name'   => $modelName,
+            ':embedding'    => $embeddingJson,
+            ':updated_at'   => time(),
+        ]);
+    }
+
+    public function getEmbedding(int $entryId): ?array
+    {
+        $stmt = $this->getDb()->prepare('SELECT * FROM embeddings WHERE entry_id = ?');
+        $stmt->execute([$entryId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row !== false ? $row : null;
+    }
+
+    public function getContentHash(int $entryId): ?string
+    {
+        $row = $this->getEmbedding($entryId);
+        return $row ? $row['content_hash'] : null;
+    }
+
+    public function getAllEmbeddings(): array
+    {
+        $stmt = $this->getDb()->query('SELECT entry_id, embedding FROM embeddings');
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function getRecommendations(int $entryId, int $limit = 5): array
+    {
+        $stmt = $this->getDb()->prepare('
+            SELECT related_entry_id, score
+            FROM recommendations
+            WHERE entry_id = ?
+            ORDER BY score DESC
+            LIMIT ?
+        ');
+        $stmt->execute([$entryId, $limit]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function replaceRecommendations(int $entryId, array $rows): void
+    {
+        $db = $this->getDb();
+        $db->beginTransaction();
+        try {
+            $del = $db->prepare('DELETE FROM recommendations WHERE entry_id = ?');
+            $del->execute([$entryId]);
+            $ins = $db->prepare('
+                INSERT INTO recommendations (entry_id, related_entry_id, score)
+                VALUES (?, ?, ?)
+            ');
+            foreach ($rows as $row) {
+                $ins->execute([$entryId, $row['related_entry_id'], $row['score']]);
+            }
+            $db->commit();
+        } catch (Exception $e) {
+            $db->rollBack();
+            throw $e;
+        }
+    }
+
+    public function clearAllEmbeddingsAndRecommendations(): void
+    {
+        $db = $this->getDb();
+        $db->exec('DELETE FROM embeddings');
+        $db->exec('DELETE FROM recommendations');
+    }
+
+    public function cleanupOrphans(array $activeEntryIds): void
+    {
+        if (empty($activeEntryIds)) {
+            return;
+        }
+        $db = $this->getDb();
+        $placeholders = implode(',', array_fill(0, count($activeEntryIds), '?'));
+        $db->prepare("DELETE FROM embeddings WHERE entry_id NOT IN ($placeholders)")
+           ->execute($activeEntryIds);
+        $db->prepare("DELETE FROM recommendations WHERE entry_id NOT IN ($placeholders) OR related_entry_id NOT IN ($placeholders)")
+           ->execute(array_merge($activeEntryIds, $activeEntryIds));
+    }
+
+    // -------------------------------------------------------------------------
+    // Embedding compute helpers (Phase 3)
+    // -------------------------------------------------------------------------
+
+    public function prepareText(string $title, string $content): string
+    {
+        $text = $title . ' ' . strip_tags($content);
+        return mb_substr($text, 0, 32000);
+    }
+
+    public function contentHash(string $title, string $content): string
+    {
+        return md5($title . $content);
+    }
+
+    /**
+     * @return array|null Decoded JSON response or null on error
+     */
+    public function fetchEmbedding(string $baseUrl, string $apiKey, string $model, string $text): ?array
+    {
+        $payload = json_encode(['model' => $model, 'input' => $text]);
+        $ch = curl_init(rtrim($baseUrl, '/') . '/v1/embeddings');
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $payload,
+            CURLOPT_HTTPHEADER     => [
+                'Content-Type: application/json',
+                'Authorization: Bearer ' . $apiKey,
+            ],
+            CURLOPT_TIMEOUT        => 30,
+        ]);
+        $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($response === false) {
+            Minz_Log::warning('RelateArticleFinder: curl error');
+            return null;
+        }
+        $decoded = json_decode($response, true);
+        if ($httpCode === 429) {
+            return ['error' => 'rate_limited', 'http_code' => 429];
+        }
+        if ($httpCode !== 200 || !isset($decoded['data'][0]['embedding'])) {
+            Minz_Log::warning('RelateArticleFinder: API error ' . $httpCode . ' ' . $response);
+            return null;
+        }
+        return $decoded;
+    }
+
+    public function parseEmbeddingResponse(?array $response): ?array
+    {
+        if ($response === null || !isset($response['data'][0]['embedding'])) {
+            return null;
+        }
+        $vec = $response['data'][0]['embedding'];
+        if (!is_array($vec)) {
+            return null;
+        }
+        return $vec;
+    }
+
+    public function cosineSimilarity(array $a, array $b): float
+    {
+        $dot = 0.0;
+        $normA = 0.0;
+        $normB = 0.0;
+        $len = count($a);
+        for ($i = 0; $i < $len; $i++) {
+            $dot   += $a[$i] * $b[$i];
+            $normA += $a[$i] * $a[$i];
+            $normB += $b[$i] * $b[$i];
+        }
+        $denom = sqrt($normA) * sqrt($normB);
+        if ($denom == 0.0) {
+            return 0.0;
+        }
+        return (float)($dot / $denom);
+    }
+
+    /**
+     * Run one batch of embedding computation.
+     *
+     * @return array{processed: int, skipped: int, deferred: bool}
+     */
+    public function runBatch(string $baseUrl, string $apiKey, string $model, int $batchSize): array
+    {
+        $processed = 0;
+        $skipped   = 0;
+        $deferred  = false;
+
+        // Fetch candidates across all feeds, newest first
+        $entryDAO = FreshRSS_Factory::createEntryDao();
+        $entries  = $entryDAO->listWhere('e', '', FreshRSS_Entry::STATE_ALL, 'DESC', $batchSize * 5);
+
+        $count = 0;
+        foreach ($entries as $entry) {
+            if ($count >= $batchSize) {
+                break;
+            }
+            $id      = (int)$entry->id();
+            $title   = $entry->title();
+            $content = $entry->content();
+            $hash    = $this->contentHash($title, $content);
+
+            if ($this->getContentHash($id) === $hash) {
+                $skipped++;
+                continue;
+            }
+
+            $text     = $this->prepareText($title, $content);
+            $response = $this->fetchEmbedding($baseUrl, $apiKey, $model, $text);
+
+            if (isset($response['error']) && $response['error'] === 'rate_limited') {
+                $deferred = true;
+                break;
+            }
+
+            $vec = $this->parseEmbeddingResponse($response);
+            if ($vec === null) {
+                continue;
+            }
+
+            $this->saveEmbedding($id, $hash, $model, json_encode($vec));
+            $this->recomputeRecommendationsForEntry($id);
+            $processed++;
+            $count++;
+        }
+
+        return ['processed' => $processed, 'skipped' => $skipped, 'deferred' => $deferred];
+    }
+
+    public function recomputeRecommendationsForEntry(int $targetId): void
+    {
+        $all = $this->getAllEmbeddings();
+        if (count($all) < 2) {
+            return;
+        }
+
+        // Build lookup map
+        $vectors = [];
+        foreach ($all as $row) {
+            $vectors[(int)$row['entry_id']] = json_decode($row['embedding'], true);
+        }
+
+        $targetVec = $vectors[$targetId] ?? null;
+        if ($targetVec === null) {
+            return;
+        }
+
+        $scores = [];
+        foreach ($vectors as $id => $vec) {
+            if ($id === $targetId) {
+                continue;
+            }
+            $scores[] = [
+                'related_entry_id' => $id,
+                'score'            => $this->cosineSimilarity($targetVec, $vec),
+            ];
+        }
+
+        usort($scores, fn($a, $b) => $b['score'] <=> $a['score']);
+        $topN = array_slice($scores, 0, 10); // store top 10; display limit applied at read time
+        $this->replaceRecommendations($targetId, $topN);
+    }
+
+    // -------------------------------------------------------------------------
+    // Related articles display (Phase 4)
+    // -------------------------------------------------------------------------
+
+    public function injectRelatedArticles(FreshRSS_Entry $entry): ?FreshRSS_Entry
+    {
+        $apiKey = FreshRSS_Context::$user_conf->attributeString('RelateArticleFinder_apiKey', '');
+        if (empty($apiKey)) {
+            return $entry;
+        }
+
+        $id    = (int)$entry->id();
+        $limit = (int)FreshRSS_Context::$user_conf->attributeInt('RelateArticleFinder_recommendCount', 5);
+        $recs  = $this->getRecommendations($id, $limit);
+
+        if (empty($recs)) {
+            return $entry;
+        }
+
+        $html = $this->buildRelatedHtml($recs);
+        $entry->_content($entry->content() . $html);
+        return $entry;
+    }
+
+    private function buildRelatedHtml(array $recs): string
+    {
+        $entryDAO = FreshRSS_Factory::createEntryDao();
+        $feedDAO  = FreshRSS_Factory::createFeedDao();
+
+        $items = '';
+        foreach ($recs as $rec) {
+            $relEntry = $entryDAO->searchById((int)$rec['related_entry_id']);
+            if ($relEntry === null) {
+                continue;
+            }
+            $feed     = $feedDAO->searchById($relEntry->feedId());
+            $feedName = $feed ? htmlspecialchars($feed->name()) : '';
+            $title    = htmlspecialchars($relEntry->title());
+            $link     = htmlspecialchars($relEntry->link());
+            $items   .= '<li class="relate-article-finder__item">'
+                      . '<a href="' . $link . '" target="_blank" rel="noopener">' . $title . '</a>'
+                      . ($feedName ? ' <span class="relate-article-finder__feed">— ' . $feedName . '</span>' : '')
+                      . '</li>';
+        }
+
+        if ($items === '') {
+            return '';
+        }
+
+        return '<div class="relate-article-finder">'
+             . '<h4 class="relate-article-finder__title">' . _t('ext.RelateArticleFinder.related_articles') . '</h4>'
+             . '<ul class="relate-article-finder__list">' . $items . '</ul>'
+             . '</div>';
+    }
+}

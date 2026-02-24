@@ -1,0 +1,8 @@
+{
+  "name": "RelateArticleFinder",
+  "entrypoint": "RelateArticleFinder",
+  "type": "user",
+  "author": "RelateArticleFinder Contributors",
+  "description": "Finds and displays related articles using OpenAI-compatible embedding API with local SQLite storage.",
+  "version": "0.1.0"
+}

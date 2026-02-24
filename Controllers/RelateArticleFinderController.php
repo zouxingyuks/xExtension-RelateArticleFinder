@@ -1,0 +1,54 @@
+<?php
+
+/**
+ * RelateArticleFinder extension controller.
+ * Handles the manual embedding trigger endpoint.
+ */
+class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionController
+{
+    /**
+     * POST ?c=extension&a=serve&x=RelateArticleFinder&f=embed
+     *
+     * Guards: authenticated user + valid CSRF token.
+     * Returns JSON: {"count": N} on success, {"error": "..."} on failure.
+     */
+    public function embedAction(): void
+    {
+        // Auth guard
+        if (!FreshRSS_Auth::hasAccess()) {
+            http_response_code(403);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => 'unauthorized']);
+            exit;
+        }
+
+        // Method + CSRF guard
+        if (!Minz_Request::isPost() || !Minz_Request::checkCsrf()) {
+            http_response_code(403);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => 'invalid_csrf']);
+            exit;
+        }
+
+        $conf   = FreshRSS_Context::$user_conf;
+        $apiKey = $conf->attributeString('RelateArticleFinder_apiKey', '');
+
+        if (empty($apiKey)) {
+            header('Content-Type: application/json');
+            echo json_encode(['error' => 'no_api_key', 'count' => 0]);
+            exit;
+        }
+
+        $baseUrl   = $conf->attributeString('RelateArticleFinder_apiBaseUrl', 'https://api.openai.com');
+        $model     = $conf->attributeString('RelateArticleFinder_model', 'text-embedding-ada-002');
+        $batchSize = (int)$conf->attributeInt('RelateArticleFinder_batchSize', 50);
+
+        /** @var RelateArticleFinderExtension $ext */
+        $ext    = Minz_ExtensionManager::findExtension('RelateArticleFinder');
+        $result = $ext->runBatch($baseUrl, $apiKey, $model, $batchSize);
+
+        header('Content-Type: application/json');
+        echo json_encode(['count' => $result['processed']]);
+        exit;
+    }
+}

@@ -1,0 +1,64 @@
+<?php
+/** @var RelateArticleFinderExtension $this */
+$conf = FreshRSS_Context::$user_conf;
+
+$apiBaseUrl     = $conf->attributeString('RelateArticleFinder_apiBaseUrl', 'https://api.openai.com');
+$apiKey         = $conf->attributeString('RelateArticleFinder_apiKey', '');
+$model          = $conf->attributeString('RelateArticleFinder_model', 'text-embedding-ada-002');
+$batchSize      = $conf->attributeInt('RelateArticleFinder_batchSize', 50);
+$recommendCount = $conf->attributeInt('RelateArticleFinder_recommendCount', 5);
+?>
+<form method="post" action="">
+    <?= Minz_View::csrf() ?>
+
+    <fieldset>
+        <legend><?= _t('ext.RelateArticleFinder.settings') ?></legend>
+
+        <div class="form-group">
+            <label for="raf_apiBaseUrl"><?= _t('ext.RelateArticleFinder.api_base_url') ?></label>
+            <input type="url" id="raf_apiBaseUrl" name="RelateArticleFinder_apiBaseUrl"
+                   value="<?= htmlspecialchars($apiBaseUrl) ?>" class="form-control" />
+        </div>
+
+        <div class="form-group">
+            <label for="raf_apiKey"><?= _t('ext.RelateArticleFinder.api_key') ?></label>
+            <input type="password" id="raf_apiKey" name="RelateArticleFinder_apiKey"
+                   value="<?= htmlspecialchars($apiKey) ?>" class="form-control" autocomplete="off" />
+        </div>
+
+        <div class="form-group">
+            <label for="raf_model"><?= _t('ext.RelateArticleFinder.model') ?></label>
+            <input type="text" id="raf_model" name="RelateArticleFinder_model"
+                   value="<?= htmlspecialchars($model) ?>" class="form-control" />
+        </div>
+
+        <div class="form-group">
+            <label for="raf_batchSize"><?= _t('ext.RelateArticleFinder.batch_size') ?></label>
+            <input type="number" id="raf_batchSize" name="RelateArticleFinder_batchSize"
+                   value="<?= (int)$batchSize ?>" min="1" max="500" class="form-control" />
+        </div>
+
+        <div class="form-group">
+            <label for="raf_recommendCount"><?= _t('ext.RelateArticleFinder.recommend_count') ?></label>
+            <input type="number" id="raf_recommendCount" name="RelateArticleFinder_recommendCount"
+                   value="<?= (int)$recommendCount ?>" min="1" max="20" class="form-control" />
+        </div>
+    </fieldset>
+
+    <div class="form-group">
+        <button type="submit" class="btn btn-primary"><?= _t('gen.action.save') ?></button>
+    </div>
+</form>
+
+<hr />
+
+<div class="relate-article-finder-embed">
+    <h3><?= _t('ext.RelateArticleFinder.embed_now_title') ?></h3>
+    <p><?= _t('ext.RelateArticleFinder.embed_now_desc') ?></p>
+    <button id="raf-embed-btn" class="btn btn-default"
+            data-url="<?= htmlspecialchars(Minz_Url::display(['c' => 'extension', 'a' => 'serve', 'x' => 'RelateArticleFinder', 'f' => 'embed'])) ?>"
+            data-csrf="<?= Minz_View::csrfToken() ?>">
+        <?= _t('ext.RelateArticleFinder.embed_now') ?>
+    </button>
+    <span id="raf-embed-status"></span>
+</div>
