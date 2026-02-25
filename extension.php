@@ -416,7 +416,7 @@ class RelateArticleFinderExtension extends Minz_Extension
 
         // Fetch candidates across all feeds, newest first
         $entryDAO = FreshRSS_Factory::createEntryDao();
-        $entries  = $entryDAO->listWhere('A', 0, FreshRSS_Entry::STATE_ALL, null, '0', '0', 'id', 'DESC', '0', [], $batchSize * 5);
+        $entries  = $entryDAO->listWhere('A', 0, FreshRSS_Entry::STATE_ALL, null, '0', '0', 'id', 'DESC', '0', [], $batchSize + 10000);
 
         $batch = [];
         foreach ($entries as $entry) {
