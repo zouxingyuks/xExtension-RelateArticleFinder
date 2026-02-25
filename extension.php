@@ -351,7 +351,8 @@ class RelateArticleFinderExtension extends Minz_Extension
         $entryDAO = FreshRSS_Factory::createEntryDao();
         $entries  = $entryDAO->listWhere('A', 0, FreshRSS_Entry::STATE_ALL, null, '0', '0', 'id', 'DESC', '0', [], $batchSize * 5);
 
-        $count = 0;
+        $count        = 0;
+        $processedIds = [];
         foreach ($entries as $entry) {
             if ($count >= $batchSize) {
                 break;
@@ -380,9 +381,14 @@ class RelateArticleFinderExtension extends Minz_Extension
             }
 
             $this->saveEmbedding($id, $hash, $model, json_encode($vec));
-            $this->recomputeRecommendationsForEntry($id);
+            $processedIds[] = $id;
             $processed++;
             $count++;
+        }
+
+        // Bulk recompute recommendations once after all embeddings saved (avoids O(n²) per-entry calls)
+        if (!empty($processedIds)) {
+            $this->recomputeRecommendationsBulk($processedIds);
         }
 
         return ['processed' => $processed, 'skipped' => $skipped, 'deferred' => $deferred];
@@ -420,6 +426,46 @@ class RelateArticleFinderExtension extends Minz_Extension
         usort($scores, fn($a, $b) => $b['score'] <=> $a['score']);
         $topN = array_slice($scores, 0, 10); // store top 10; display limit applied at read time
         $this->replaceRecommendations($targetId, $topN);
+    }
+
+    /**
+     * Recompute recommendations for multiple entries using a single getAllEmbeddings() fetch.
+     *
+     * @param int[] $targetIds
+     */
+    public function recomputeRecommendationsBulk(array $targetIds): void
+    {
+        $all = $this->getAllEmbeddings();
+        if (count($all) < 2) {
+            return;
+        }
+
+        $vectors = [];
+        foreach ($all as $row) {
+            $vectors[(int)$row['entry_id']] = json_decode($row['embedding'], true);
+        }
+
+        foreach ($targetIds as $targetId) {
+            $targetVec = $vectors[$targetId] ?? null;
+            if ($targetVec === null) {
+                continue;
+            }
+
+            $scores = [];
+            foreach ($vectors as $id => $vec) {
+                if ($id === $targetId) {
+                    continue;
+                }
+                $scores[] = [
+                    'related_entry_id' => $id,
+                    'score'            => $this->cosineSimilarity($targetVec, $vec),
+                ];
+            }
+
+            usort($scores, fn($a, $b) => $b['score'] <=> $a['score']);
+            $topN = array_slice($scores, 0, 10);
+            $this->replaceRecommendations($targetId, $topN);
+        }
     }
 
     // -------------------------------------------------------------------------
