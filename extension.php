@@ -59,7 +59,11 @@ class RelateArticleFinderExtension extends Minz_Extension
 
         // If model changed, invalidate all stored embeddings and recommendations
         if ($newModel !== $oldModel && !empty($oldModel)) {
-            $this->clearAllEmbeddingsAndRecommendations();
+            try {
+                $this->clearAllEmbeddingsAndRecommendations();
+            } catch (Throwable $e) {
+                Minz_Log::warning('RelateArticleFinder handleConfigureAction degraded: ' . $e->getMessage());
+            }
         }
     }
 
