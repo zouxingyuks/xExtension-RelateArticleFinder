@@ -22,8 +22,8 @@ class RelateArticleFinderExtension extends Minz_Extension
         $this->registerHook('entry_before_display', [$this, 'injectRelatedArticles']);
         $this->registerHook('freshrss_user_maintenance', [$this, 'maintenanceHook']);
         $this->registerController('RelateArticleFinder');
-        $this->registerCss($this->getFileUrl('static/style.css'));
-        $this->registerJs($this->getFileUrl('static/script.js'));
+        Minz_View::appendStyle($this->getFileUrl('style.css', 'css'));
+        Minz_View::appendScript($this->getFileUrl('script.js', 'js'));
     }
 
     public function install(): bool
