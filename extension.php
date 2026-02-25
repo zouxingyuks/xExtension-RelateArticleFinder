@@ -276,7 +276,7 @@ class RelateArticleFinderExtension extends Minz_Extension
     public function fetchEmbedding(string $baseUrl, string $apiKey, string $model, string $text): ?array
     {
         $payload = json_encode(['model' => $model, 'input' => $text]);
-        $ch = curl_init(rtrim($baseUrl, '/') . '/v1/embeddings');
+        $ch = curl_init(rtrim($baseUrl, '/'). '/embeddings');
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_POST           => true,
