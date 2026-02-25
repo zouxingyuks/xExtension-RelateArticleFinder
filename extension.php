@@ -122,11 +122,21 @@ class RelateArticleFinderExtension extends Minz_Extension
                 entry_id         INTEGER NOT NULL,
                 related_entry_id INTEGER NOT NULL,
                 score            REAL NOT NULL,
+                title            TEXT NOT NULL DEFAULT \'\',
+                link             TEXT NOT NULL DEFAULT \'\',
+                feed_name        TEXT NOT NULL DEFAULT \'\',
                 PRIMARY KEY (entry_id, related_entry_id)
             )
         ');
+        // Migrate existing DBs: add columns if absent
+        foreach (['title', 'link', 'feed_name'] as $col) {
+            try {
+                $this->db->exec("ALTER TABLE recommendations ADD COLUMN $col TEXT NOT NULL DEFAULT ''");
+            } catch (Exception $e) {
+                // Column already exists — ignore
+            }
+        }
     }
-
     private function deleteDatabase(): void
     {
         $path = $this->getExtensionUserPath() . '/RelateArticleFinder.sqlite';
@@ -184,8 +194,7 @@ class RelateArticleFinderExtension extends Minz_Extension
     public function getRecommendations(int $entryId, int $limit = 5): array
     {
         $stmt = $this->getDb()->prepare('
-            SELECT related_entry_id, score
-            FROM recommendations
+            SELECT related_entry_id, score, title, link, feed_name
             WHERE entry_id = ?
             ORDER BY score DESC
             LIMIT ?
@@ -202,11 +211,11 @@ class RelateArticleFinderExtension extends Minz_Extension
             $del = $db->prepare('DELETE FROM recommendations WHERE entry_id = ?');
             $del->execute([$entryId]);
             $ins = $db->prepare('
-                INSERT INTO recommendations (entry_id, related_entry_id, score)
-                VALUES (?, ?, ?)
+                INSERT INTO recommendations (entry_id, related_entry_id, score, title, link, feed_name)
+                VALUES (?, ?, ?, ?, ?, ?)
             ');
             foreach ($rows as $row) {
-                $ins->execute([$entryId, $row['related_entry_id'], $row['score']]);
+                $ins->execute([$entryId, $row['related_entry_id'], $row['score'], $row['title'] ?? '', $row['link'] ?? '', $row['feed_name'] ?? '']);
             }
             $db->commit();
         } catch (Exception $e) {
@@ -536,6 +545,26 @@ class RelateArticleFinderExtension extends Minz_Extension
 
             usort($scores, fn($a, $b) => $b['score'] <=> $a['score']);
             $topN = array_slice($scores, 0, 10);
+
+            // Fetch metadata from FreshRSS main DB (safe here — not inside a hook)
+            $entryDAO = FreshRSS_Factory::createEntryDao();
+            $feedDAO  = FreshRSS_Factory::createFeedDao();
+            foreach ($topN as &$row) {
+                try {
+                    $relEntry = $entryDAO->searchById((int)$row['related_entry_id']);
+                    if ($relEntry !== null) {
+                        $feed = $feedDAO->searchById($relEntry->feedId());
+                        $row['title']     = $relEntry->title() ?? '';
+                        $row['link']      = $relEntry->link() ?? '';
+                        $row['feed_name'] = $feed ? ($feed->name() ?? '') : '';
+                    } else {
+                        $row['title'] = $row['link'] = $row['feed_name'] = '';
+                    }
+                } catch (Throwable $e) {
+                    $row['title'] = $row['link'] = $row['feed_name'] = '';
+                }
+            }
+            unset($row);
             $this->replaceRecommendations($targetId, $topN);
         }
     }
@@ -572,23 +601,18 @@ class RelateArticleFinderExtension extends Minz_Extension
 
     private function buildRelatedHtml(array $recs): string
     {
-        $entryDAO = FreshRSS_Factory::createEntryDao();
-        $feedDAO  = FreshRSS_Factory::createFeedDao();
-
         $items = '';
         foreach ($recs as $rec) {
-            $relEntry = $entryDAO->searchById((int)$rec['related_entry_id']);
-            if ($relEntry === null) {
+            $title    = htmlspecialchars($rec['title'] ?? '');
+            $link     = htmlspecialchars($rec['link'] ?? '');
+            $feedName = htmlspecialchars($rec['feed_name'] ?? '');
+            if ($title === '' || $link === '') {
                 continue;
             }
-            $feed     = $feedDAO->searchById($relEntry->feedId());
-            $feedName = $feed ? htmlspecialchars($feed->name()) : '';
-            $title    = htmlspecialchars($relEntry->title());
-            $link     = htmlspecialchars($relEntry->link());
-            $items   .= '<li class="relate-article-finder__item">'
-                      . '<a href="' . $link . '" target="_blank" rel="noopener">' . $title . '</a>'
-                      . ($feedName ? ' <span class="relate-article-finder__feed">— ' . $feedName . '</span>' : '')
-                      . '</li>';
+            $items .= '<li class="relate-article-finder__item">'
+                    . '<a href="' . $link . '" target="_blank" rel="noopener">' . $title . '</a>'
+                    . ($feedName ? ' <span class="relate-article-finder__feed">— ' . $feedName . '</span>' : '')
+                    . '</li>';
         }
 
         if ($items === '') {
