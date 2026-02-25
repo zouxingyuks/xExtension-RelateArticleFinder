@@ -71,12 +71,35 @@ class RelateArticleFinderExtension extends Minz_Extension
     {
         if ($this->db === null) {
             $path = $this->getExtensionUserPath() . '/RelateArticleFinder.sqlite';
-            $this->db = new PDO('sqlite:' . $path);
-            $this->db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-            $this->db->exec('PRAGMA journal_mode=WAL');
-            $this->initSchema();
+            $this->ensureDatabaseDirectory($path);
+
+            try {
+                $this->db = new PDO('sqlite:' . $path);
+                $this->db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+                $this->db->exec('PRAGMA journal_mode=WAL');
+                $this->initSchema();
+            } catch (PDOException $e) {
+                Minz_Log::error('RelateArticleFinder: cannot open sqlite ' . $path . ' : ' . $e->getMessage());
+                throw $e;
+            }
         }
+
         return $this->db;
+    }
+
+    private function ensureDatabaseDirectory(string $databasePath): void
+    {
+        $directory = dirname($databasePath);
+
+        if (!is_dir($directory)) {
+            if (!mkdir($directory, 0775, true) && !is_dir($directory)) {
+                throw new RuntimeException('RelateArticleFinder: failed to create sqlite directory: ' . $directory);
+            }
+        }
+
+        if (!is_writable($directory)) {
+            throw new RuntimeException('RelateArticleFinder: sqlite directory is not writable: ' . $directory);
+        }
     }
 
     private function initSchema(): void
@@ -103,8 +126,13 @@ class RelateArticleFinderExtension extends Minz_Extension
     private function deleteDatabase(): void
     {
         $path = $this->getExtensionUserPath() . '/RelateArticleFinder.sqlite';
-        if (file_exists($path)) {
-            unlink($path);
+
+        $this->db = null;
+
+        foreach ([$path, $path . '-wal', $path . '-shm'] as $filePath) {
+            if (file_exists($filePath) && !unlink($filePath)) {
+                Minz_Log::warning('RelateArticleFinder: failed to delete sqlite file: ' . $filePath);
+            }
         }
     }
 
@@ -381,17 +409,23 @@ class RelateArticleFinderExtension extends Minz_Extension
             return $entry;
         }
 
-        $id    = (int)$entry->id();
-        $limit = (int)FreshRSS_Context::$user_conf->attributeInt('RelateArticleFinder_recommendCount', 5);
-        $recs  = $this->getRecommendations($id, $limit);
+        try {
+            $id    = (int)$entry->id();
+            $limit = (int)FreshRSS_Context::$user_conf->attributeInt('RelateArticleFinder_recommendCount', 5);
+            $recs  = $this->getRecommendations($id, $limit);
 
-        if (empty($recs)) {
+            if (empty($recs)) {
+                return $entry;
+            }
+
+            $html = $this->buildRelatedHtml($recs);
+            $entry->_content($entry->content() . $html);
+
+            return $entry;
+        } catch (Throwable $e) {
+            Minz_Log::warning('RelateArticleFinder injectRelatedArticles degraded: ' . $e->getMessage());
             return $entry;
         }
-
-        $html = $this->buildRelatedHtml($recs);
-        $entry->_content($entry->content() . $html);
-        return $entry;
     }
 
     private function buildRelatedHtml(array $recs): string
@@ -429,23 +463,26 @@ class RelateArticleFinderExtension extends Minz_Extension
     // Maintenance hook (Phase 7)
     // -------------------------------------------------------------------------
 
-    /**
-     * Called by FreshRSS user maintenance cron.
-     * Cleans up orphaned embeddings/recommendations for deleted entries.
-     */
     public function maintenanceHook(): void
     {
         $apiKey = FreshRSS_Context::$user_conf->attributeString('RelateArticleFinder_apiKey', '');
         if (empty($apiKey)) {
             return;
         }
-        $entryDAO      = FreshRSS_Factory::createEntryDao();
-        $entries       = $entryDAO->listWhere('e', '', FreshRSS_Entry::STATE_ALL, 'DESC', 10000);
-        $activeIds     = [];
-        foreach ($entries as $entry) {
-            $activeIds[] = (int)$entry->id();
+
+        try {
+            $entryDAO  = FreshRSS_Factory::createEntryDao();
+            $entries   = $entryDAO->listWhere('e', '', FreshRSS_Entry::STATE_ALL, 'DESC', 10000);
+            $activeIds = [];
+
+            foreach ($entries as $entry) {
+                $activeIds[] = (int)$entry->id();
+            }
+
+            $this->cleanupOrphans($activeIds);
+        } catch (Throwable $e) {
+            Minz_Log::warning('RelateArticleFinder maintenanceHook degraded: ' . $e->getMessage());
         }
-        $this->cleanupOrphans($activeIds);
     }
 
 }

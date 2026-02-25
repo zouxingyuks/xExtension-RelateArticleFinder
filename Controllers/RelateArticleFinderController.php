@@ -6,12 +6,6 @@
  */
 class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionController
 {
-    /**
-     * POST ?c=extension&a=serve&x=RelateArticleFinder&f=embed
-     *
-     * Guards: authenticated user + valid CSRF token.
-     * Returns JSON: {"count": N} on success, {"error": "..."} on failure.
-     */
     public function embedAction(): void
     {
         // Auth guard
@@ -43,12 +37,23 @@ class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionControlle
         $model     = $conf->attributeString('RelateArticleFinder_model', 'text-embedding-ada-002');
         $batchSize = (int)$conf->attributeInt('RelateArticleFinder_batchSize', 50);
 
-        /** @var RelateArticleFinderExtension $ext */
-        $ext    = Minz_ExtensionManager::findExtension('RelateArticleFinder');
-        $result = $ext->runBatch($baseUrl, $apiKey, $model, $batchSize);
+        try {
+            /** @var RelateArticleFinderExtension $ext */
+            $ext = Minz_ExtensionManager::findExtension('RelateArticleFinder');
+            if (!$ext instanceof RelateArticleFinderExtension) {
+                throw new RuntimeException('RelateArticleFinder extension instance not available');
+            }
 
-        header('Content-Type: application/json');
-        echo json_encode(['count' => $result['processed']]);
+            $result = $ext->runBatch($baseUrl, $apiKey, $model, $batchSize);
+            header('Content-Type: application/json');
+            echo json_encode(['count' => $result['processed']]);
+        } catch (Throwable $e) {
+            Minz_Log::error('RelateArticleFinder embedAction failed: ' . $e->getMessage());
+            http_response_code(503);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => 'db_unavailable', 'count' => 0]);
+        }
+
         exit;
     }
 }
