@@ -41,3 +41,26 @@
     font-size: 0.85em;
     color: #888;
 }
+
+.raf-embed-status {
+    display: inline-block;
+    margin-left: 0.6em;
+    padding: 0.2em 0.5em;
+    border-radius: 4px;
+    font-size: 0.9em;
+}
+
+.raf-embed-status--loading {
+    color: #8a6d3b;
+    background: #fcf8e3;
+}
+
+.raf-embed-status--success {
+    color: #2e7d32;
+    background: #e8f5e9;
+}
+
+.raf-embed-status--error {
+    color: #c62828;
+    background: #ffebee;
+}
