@@ -292,7 +292,7 @@ class RelateArticleFinderExtension extends Minz_Extension
         curl_close($ch);
 
         if ($response === false) {
-            Minz_Log::warning('RelateArticleFinder: curl error');
+            Minz_Log::warning(json_encode(['event' => 'curl_error', 'method' => 'fetchEmbedding']));
             return null;
         }
         $decoded = json_decode($response, true);
@@ -300,7 +300,7 @@ class RelateArticleFinderExtension extends Minz_Extension
             return ['error' => 'rate_limited', 'http_code' => 429];
         }
         if ($httpCode !== 200 || !isset($decoded['data'][0]['embedding'])) {
-            Minz_Log::warning('RelateArticleFinder: API error ' . $httpCode . ' ' . $response);
+            Minz_Log::warning(json_encode(['event' => 'api_error', 'method' => 'fetchEmbedding', 'http_code' => $httpCode]));
             return null;
         }
         return $decoded;
@@ -336,7 +336,7 @@ class RelateArticleFinderExtension extends Minz_Extension
         curl_close($ch);
 
         if ($response === false) {
-            Minz_Log::warning('RelateArticleFinder: curl error');
+            Minz_Log::warning(json_encode(['event' => 'curl_error', 'method' => 'fetchEmbeddingsBatch']));
             return ['deferred' => false, 'results' => []];
         }
 
@@ -346,7 +346,7 @@ class RelateArticleFinderExtension extends Minz_Extension
         }
 
         if ($httpCode !== 200 || !isset($decoded['data']) || !is_array($decoded['data'])) {
-            Minz_Log::warning('RelateArticleFinder: API error ' . $httpCode . ' ' . $response);
+            Minz_Log::warning(json_encode(['event' => 'api_error', 'method' => 'fetchEmbeddingsBatch', 'http_code' => $httpCode]));
             return ['deferred' => false, 'results' => []];
         }
 
