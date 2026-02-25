@@ -1,40 +1,40 @@
 (function () {
     'use strict';
 
-    document.addEventListener('DOMContentLoaded', function () {
-        var btn = document.getElementById('raf-embed-btn');
-        if (!btn) return;
+    // Use event delegation so the handler works even when the configure panel
+    // is injected into the DOM after initial page load (AJAX slider).
+    document.addEventListener('click', function (e) {
+        var btn = e.target;
+        if (!btn || btn.id !== 'raf-embed-btn') return;
 
-        btn.addEventListener('click', function () {
-            var url    = btn.getAttribute('data-url');
-            var csrf   = btn.getAttribute('data-csrf');
-            var status = document.getElementById('raf-embed-status');
+        var url    = btn.getAttribute('data-url');
+        var csrf   = btn.getAttribute('data-csrf');
+        var status = document.getElementById('raf-embed-status');
 
-            btn.disabled = true;
-            if (status) status.textContent = '…';
+        btn.disabled = true;
+        if (status) status.textContent = '…';
 
-            var body = new URLSearchParams();
-            body.append('_csrf', csrf);
+        var body = new URLSearchParams();
+        body.append('_csrf', csrf || '');
 
-            fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: body.toString(),
+        fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+        })
+            .then(function (res) { return res.json(); })
+            .then(function (data) {
+                if (data && data.error) {
+                    if (status) status.textContent = '✗ ' + data.error;
+                } else {
+                    if (status) status.textContent = '✓ processed: ' + (data ? data.count : 0);
+                }
             })
-                .then(function (res) { return res.json(); })
-                .then(function (data) {
-                    if (data.error) {
-                        if (status) status.textContent = '✗ ' + data.error;
-                    } else {
-                        if (status) status.textContent = '✓ processed: ' + data.count;
-                    }
-                })
-                .catch(function (err) {
-                    if (status) status.textContent = '✗ ' + err.message;
-                })
-                .finally(function () {
-                    btn.disabled = false;
-                });
-        });
+            .catch(function (err) {
+                if (status) status.textContent = '✗ ' + (err && err.message ? err.message : 'request_failed');
+            })
+            .finally(function () {
+                btn.disabled = false;
+            });
     });
 })();
