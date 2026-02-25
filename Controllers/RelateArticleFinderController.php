@@ -46,7 +46,7 @@ class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionControlle
 
             $result = $ext->runBatch($baseUrl, $apiKey, $model, $batchSize);
             header('Content-Type: application/json');
-            echo json_encode(['count' => $result['processed']]);
+            echo json_encode(['count' => $result['processed'], 'deferred' => $result['deferred'], 'done' => ($result['processed'] === 0 && !$result['deferred'])]);
         } catch (Throwable $e) {
             Minz_Log::error('RelateArticleFinder embedAction failed: ' . $e->getMessage());
             http_response_code(503);
