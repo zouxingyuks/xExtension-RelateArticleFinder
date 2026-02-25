@@ -222,6 +222,22 @@ class RelateArticleFinderExtension extends Minz_Extension
         $db->exec('DELETE FROM recommendations');
     }
 
+    public function getEmbeddingStats(): array
+    {
+        try {
+            $db = $this->getDb();
+            $embedded = (int)$db->query('SELECT COUNT(*) FROM embeddings')->fetchColumn();
+            $entryDAO = FreshRSS_Factory::createEntryDao();
+            $total    = 0;
+            foreach ($entryDAO->listWhere('e', '', FreshRSS_Entry::STATE_ALL, 'DESC', 100000) as $e) {
+                $total++;
+            }
+            return ['embedded' => $embedded, 'total' => $total, 'pending' => max(0, $total - $embedded)];
+        } catch (Throwable $e) {
+            return ['embedded' => 0, 'total' => 0, 'pending' => 0, 'error' => $e->getMessage()];
+        }
+    }
+
     public function cleanupOrphans(array $activeEntryIds): void
     {
         if (empty($activeEntryIds)) {

@@ -65,8 +65,33 @@ if ($recommendCount <= 0) {
 
 <hr />
 
+<?php
+// Embedding stats
+$stats = ['embedded' => 0, 'total' => 0, 'pending' => 0];
+if (empty($apiKey)) {
+    $statsNote = _t('ext.RelateArticleFinder.no_api_key');
+} else {
+    try {
+        $stats = $this->getEmbeddingStats();
+        $statsNote = null;
+    } catch (Throwable $e) {
+        $statsNote = $e->getMessage();
+    }
+}
+?>
 <div class="relate-article-finder-embed">
     <h3><?= _t('ext.RelateArticleFinder.embed_now_title') ?></h3>
+
+    <div class="raf-stats" style="margin-bottom:0.8em;padding:0.6em 0.8em;background:#f5f5f5;border-radius:4px;font-size:0.9em;">
+        <?php if (!empty($statsNote)): ?>
+            <span style="color:#888"><?= htmlspecialchars($statsNote) ?></span>
+        <?php else: ?>
+            <strong><?= _t('ext.RelateArticleFinder.stats_embedded') ?>:</strong> <?= (int)$stats['embedded'] ?> &nbsp;|&nbsp;
+            <strong><?= _t('ext.RelateArticleFinder.stats_total') ?>:</strong> <?= (int)$stats['total'] ?> &nbsp;|&nbsp;
+            <strong><?= _t('ext.RelateArticleFinder.stats_pending') ?>:</strong> <?= (int)$stats['pending'] ?>
+        <?php endif; ?>
+    </div>
+
     <p><?= _t('ext.RelateArticleFinder.embed_now_desc') ?></p>
     <button id="raf-embed-btn" class="btn btn-default"
             data-url="<?= _url('extension', 'serve', 'x', $this->getName(), 'f', 'embed') ?>"

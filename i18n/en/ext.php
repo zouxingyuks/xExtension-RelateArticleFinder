@@ -11,6 +11,10 @@ return [
         'embed_now_title'   => 'Compute Embeddings Now',
         'embed_now_desc'    => 'Trigger a batch embedding run for unprocessed articles.',
         'embed_now'         => 'Run Embedding Batch',
+        'stats_embedded'    => 'Embedded',
+        'stats_total'       => 'Total articles',
+        'stats_pending'     => 'Pending',
+        'no_api_key'        => 'Set API Key to view embedding stats.',
         'related_articles'  => 'Related Articles',
     ],
 ];
