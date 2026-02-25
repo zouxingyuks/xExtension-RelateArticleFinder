@@ -22,54 +22,28 @@
         btn.disabled = true;
         setEmbedStatus(status, 'loading', '准备中…');
 
-        var totalProcessed = 0;
-        var batchNum       = 0;
+        var body = new URLSearchParams();
+        body.append('_csrf', csrf || '');
 
-        function runNextBatch() {
-            batchNum++;
-            setEmbedStatus(status, 'loading', '第 ' + batchNum + ' 批处理中… 已处理: ' + totalProcessed);
+        fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+        })
+            .then(function (res) { return res.json(); })
+            .then(function (data) {
+                if (data && data.error) {
+                    setEmbedStatus(status, 'error', '✗ ' + data.error);
+                    return;
+                }
 
-            var body = new URLSearchParams();
-            body.append('_csrf', csrf || '');
-
-            fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: body.toString(),
+                setEmbedStatus(status, 'success', '✓ 已触发');
             })
-                .then(function (res) { return res.json(); })
-                .then(function (data) {
-                    if (data && data.error) {
-                        setEmbedStatus(status, 'error', '✗ ' + data.error);
-                        btn.disabled = false;
-                        return;
-                    }
-
-                    totalProcessed += (data ? data.count : 0);
-
-                    if (data && data.done) {
-                        // No more entries to process
-                        setEmbedStatus(status, 'success', '✓ 全量同步完成，共处理: ' + totalProcessed);
-                        btn.disabled = false;
-                        return;
-                    }
-
-                    if (data && data.deferred) {
-                        // Rate limited — wait 5s then retry
-                        setEmbedStatus(status, 'loading', '速率限制，5秒后继续… 已处理: ' + totalProcessed);
-                        setTimeout(runNextBatch, 5000);
-                        return;
-                    }
-
-                    // More batches remain — continue immediately
-                    setTimeout(runNextBatch, 200);
-                })
-                .catch(function (err) {
-                    setEmbedStatus(status, 'error', '✗ ' + (err && err.message ? err.message : 'request_failed'));
-                    btn.disabled = false;
-                });
-        }
-
-        runNextBatch();
+            .catch(function (err) {
+                setEmbedStatus(status, 'error', '✗ ' + (err && err.message ? err.message : 'request_failed'));
+            })
+            .finally(function () {
+                btn.disabled = false;
+            });
     });
 })();

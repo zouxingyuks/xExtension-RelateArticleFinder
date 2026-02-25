@@ -306,6 +306,64 @@ class RelateArticleFinderExtension extends Minz_Extension
         return $decoded;
     }
 
+    /**
+     * @param array<int, array{id:int, text:string}> $items
+     * @return array{deferred: bool, results: array<int, array{id:int, vec:array}>}
+     */
+    private function fetchEmbeddingsBatch(string $baseUrl, string $apiKey, string $model, array $items): array
+    {
+        if (empty($items)) {
+            return ['deferred' => false, 'results' => []];
+        }
+
+        $payload = json_encode([
+            'model' => $model,
+            'input' => array_column($items, 'text'),
+        ]);
+        $ch = curl_init(rtrim($baseUrl, '/') . '/embeddings');
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $payload,
+            CURLOPT_HTTPHEADER     => [
+                'Content-Type: application/json',
+                'Authorization: Bearer ' . $apiKey,
+            ],
+            CURLOPT_TIMEOUT        => 30,
+        ]);
+        $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($response === false) {
+            Minz_Log::warning('RelateArticleFinder: curl error');
+            return ['deferred' => false, 'results' => []];
+        }
+
+        $decoded = json_decode($response, true);
+        if ($httpCode === 429) {
+            return ['deferred' => true, 'results' => []];
+        }
+
+        if ($httpCode !== 200 || !isset($decoded['data']) || !is_array($decoded['data'])) {
+            Minz_Log::warning('RelateArticleFinder: API error ' . $httpCode . ' ' . $response);
+            return ['deferred' => false, 'results' => []];
+        }
+
+        $results = [];
+        foreach ($items as $index => $item) {
+            if (!isset($decoded['data'][$index]['embedding']) || !is_array($decoded['data'][$index]['embedding'])) {
+                continue;
+            }
+            $results[] = [
+                'id'  => (int)$item['id'],
+                'vec' => $decoded['data'][$index]['embedding'],
+            ];
+        }
+
+        return ['deferred' => false, 'results' => $results];
+    }
+
     public function parseEmbeddingResponse(?array $response): ?array
     {
         if ($response === null || !isset($response['data'][0]['embedding'])) {
@@ -351,10 +409,9 @@ class RelateArticleFinderExtension extends Minz_Extension
         $entryDAO = FreshRSS_Factory::createEntryDao();
         $entries  = $entryDAO->listWhere('A', 0, FreshRSS_Entry::STATE_ALL, null, '0', '0', 'id', 'DESC', '0', [], $batchSize * 5);
 
-        $count        = 0;
-        $processedIds = [];
+        $batch = [];
         foreach ($entries as $entry) {
-            if ($count >= $batchSize) {
+            if (count($batch) >= $batchSize) {
                 break;
             }
             $id      = (int)$entry->id();
@@ -367,23 +424,38 @@ class RelateArticleFinderExtension extends Minz_Extension
                 continue;
             }
 
-            $text     = $this->prepareText($title, $content);
-            $response = $this->fetchEmbedding($baseUrl, $apiKey, $model, $text);
+            $batch[] = [
+                'id'   => $id,
+                'hash' => $hash,
+                'text' => $this->prepareText($title, $content),
+            ];
+        }
 
-            if (isset($response['error']) && $response['error'] === 'rate_limited') {
-                $deferred = true;
-                break;
-            }
+        if (empty($batch)) {
+            return ['processed' => 0, 'skipped' => $skipped, 'deferred' => false];
+        }
 
-            $vec = $this->parseEmbeddingResponse($response);
-            if ($vec === null) {
+        $result = $this->fetchEmbeddingsBatch($baseUrl, $apiKey, $model, $batch);
+        if (!empty($result['deferred'])) {
+            return ['processed' => 0, 'skipped' => $skipped, 'deferred' => true];
+        }
+
+        $hashById      = [];
+        $processedIds  = [];
+        foreach ($batch as $item) {
+            $hashById[(int)$item['id']] = (string)$item['hash'];
+        }
+
+        foreach ($result['results'] as $row) {
+            $id  = (int)$row['id'];
+            $vec = is_array($row['vec']) ? $row['vec'] : null;
+            if ($vec === null || !isset($hashById[$id])) {
                 continue;
             }
 
-            $this->saveEmbedding($id, $hash, $model, json_encode($vec));
+            $this->saveEmbedding($id, $hashById[$id], $model, json_encode($vec));
             $processedIds[] = $id;
             $processed++;
-            $count++;
         }
 
         // Bulk recompute recommendations once after all embeddings saved (avoids O(n²) per-entry calls)
