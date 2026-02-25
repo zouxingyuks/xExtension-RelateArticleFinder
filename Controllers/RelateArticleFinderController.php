@@ -17,7 +17,7 @@ class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionControlle
         }
 
         // Method + CSRF guard
-        if (!Minz_Request::isPost() || !Minz_Request::checkCsrf()) {
+        if (!Minz_Request::isPost() || !FreshRSS_Auth::isCsrfOk()) {
             http_response_code(403);
             header('Content-Type: application/json');
             echo json_encode(['error' => 'invalid_csrf']);

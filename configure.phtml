@@ -94,7 +94,7 @@ if (empty($apiKey)) {
 
     <p><?= _t('ext.RelateArticleFinder.embed_now_desc') ?></p>
     <button id="raf-embed-btn" class="btn btn-default"
-            data-url="<?= _url('extension', 'serve', 'x', $this->getName(), 'f', 'embed') ?>"
+            data-url="<?= _url('RelateArticleFinder', 'embed') ?>"
             data-csrf="<?= FreshRSS_Auth::csrfToken() ?>">
         <?= _t('ext.RelateArticleFinder.embed_now') ?>
     </button>
