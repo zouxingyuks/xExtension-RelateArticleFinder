@@ -526,6 +526,10 @@ class RelateArticleFinderExtension extends Minz_Extension
             $vectors[(int)$row['entry_id']] = json_decode($row['embedding'], true);
         }
 
+        // Collect all top-N results first, then batch-fetch metadata
+        $allTopN = [];  // [targetId => [rows]]
+        $neededIds = [];
+
         foreach ($targetIds as $targetId) {
             $targetVec = $vectors[$targetId] ?? null;
             if ($targetVec === null) {
@@ -545,24 +549,43 @@ class RelateArticleFinderExtension extends Minz_Extension
 
             usort($scores, fn($a, $b) => $b['score'] <=> $a['score']);
             $topN = array_slice($scores, 0, 10);
+            $allTopN[$targetId] = $topN;
+            foreach ($topN as $row) {
+                $neededIds[$row['related_entry_id']] = true;
+            }
+        }
 
-            // Fetch metadata from FreshRSS main DB (safe here — not inside a hook)
-            $entryDAO = FreshRSS_Factory::createEntryDao();
-            $feedDAO  = FreshRSS_Factory::createFeedDao();
-            foreach ($topN as &$row) {
-                try {
-                    $relEntry = $entryDAO->searchById((int)$row['related_entry_id']);
+        // Batch-fetch metadata for all needed entry IDs in one pass
+        $metaCache = [];  // [entry_id => ['title','link','feed_name']]
+        if (!empty($neededIds)) {
+            try {
+                $entryDAO = FreshRSS_Factory::createEntryDao();
+                $feedDAO  = FreshRSS_Factory::createFeedDao();
+                foreach (array_keys($neededIds) as $eid) {
+                    $relEntry = $entryDAO->searchById((int)$eid);
                     if ($relEntry !== null) {
                         $feed = $feedDAO->searchById($relEntry->feedId());
-                        $row['title']     = $relEntry->title() ?? '';
-                        $row['link']      = $relEntry->link() ?? '';
-                        $row['feed_name'] = $feed ? ($feed->name() ?? '') : '';
+                        $metaCache[$eid] = [
+                            'title'     => $relEntry->title() ?? '',
+                            'link'      => $relEntry->link() ?? '',
+                            'feed_name' => $feed ? ($feed->name() ?? '') : '',
+                        ];
                     } else {
-                        $row['title'] = $row['link'] = $row['feed_name'] = '';
+                        $metaCache[$eid] = ['title' => '', 'link' => '', 'feed_name' => ''];
                     }
-                } catch (Throwable $e) {
-                    $row['title'] = $row['link'] = $row['feed_name'] = '';
                 }
+            } catch (Throwable $e) {
+                // Metadata fetch failed — store empty strings
+            }
+        }
+
+        // Now save recommendations with cached metadata
+        foreach ($allTopN as $targetId => $topN) {
+            foreach ($topN as &$row) {
+                $eid = $row['related_entry_id'];
+                $row['title']     = $metaCache[$eid]['title'] ?? '';
+                $row['link']      = $metaCache[$eid]['link'] ?? '';
+                $row['feed_name'] = $metaCache[$eid]['feed_name'] ?? '';
             }
             unset($row);
             $this->replaceRecommendations($targetId, $topN);
