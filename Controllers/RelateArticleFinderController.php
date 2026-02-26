@@ -43,10 +43,15 @@ class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionControlle
             if (!$ext instanceof RelateArticleFinderExtension) {
                 throw new RuntimeException('RelateArticleFinder extension instance not available');
             }
-
-            $result = $ext->runBatch($baseUrl, $apiKey, $model, $batchSize);
+            // Run batch in a background CLI process to avoid MySQL unbuffered query conflicts
+            $username  = basename(FreshRSS_Context::userPath());
+            $cliScript = __DIR__ . '/../cli/run_batch.php';
+            $logFile   = sys_get_temp_dir() . '/raf_batch_' . preg_replace('/[^a-z0-9_]/i', '', $username) . '.log';
+            $cmd = 'php ' . escapeshellarg($cliScript) . ' ' . escapeshellarg($username)
+                 . ' > ' . escapeshellarg($logFile) . ' 2>&1 &';
+            exec($cmd);
             header('Content-Type: application/json');
-            echo json_encode(['count' => $result['processed'], 'deferred' => $result['deferred'], 'done' => ($result['processed'] === 0 && !$result['deferred'])]);
+            echo json_encode(['count' => 0, 'deferred' => false, 'done' => false, 'queued' => true]);
         } catch (Throwable $e) {
             Minz_Log::error('RelateArticleFinder embedAction failed: ' . $e->getMessage());
             http_response_code(503);
