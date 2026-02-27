@@ -44,7 +44,7 @@ class FreshExtension_RelateArticleFinder_Controller extends Minz_ActionControlle
                 throw new RuntimeException('RelateArticleFinder extension instance not available');
             }
             // Run batch in a background CLI process to avoid MySQL unbuffered query conflicts
-            $username  = basename(FreshRSS_Context::userPath());
+            $username  = FreshRSS_Context::$user_conf->attributeString('username', '');
             $cliScript = __DIR__ . '/../cli/run_batch.php';
             $logFile   = sys_get_temp_dir() . '/raf_batch_' . preg_replace('/[^a-z0-9_]/i', '', $username) . '.log';
             $cmd = 'php ' . escapeshellarg($cliScript) . ' ' . escapeshellarg($username)
