@@ -195,6 +195,7 @@ class RelateArticleFinderExtension extends Minz_Extension
     {
         $stmt = $this->getDb()->prepare('
             SELECT related_entry_id, score, title, link, feed_name
+            FROM recommendations
             WHERE entry_id = ?
             ORDER BY score DESC
             LIMIT ?
@@ -317,9 +318,9 @@ class RelateArticleFinderExtension extends Minz_Extension
 
     /**
      * @param array<int, array{id:int, text:string}> $items
-     * @return array{deferred: bool, results: array<int, array{id:int, vec:array}>}
+     * @return array{deferred: bool, results: array<int, array{id:int, vec:array}>, error?: string}
      */
-    private function fetchEmbeddingsBatch(string $baseUrl, string $apiKey, string $model, array $items): array
+    private function fetchEmbeddingsBatch(string $baseUrl, string $apiKey, string $model, array $items, int $maxRetries = 3): array
     {
         if (empty($items)) {
             return ['deferred' => false, 'results' => []];
@@ -329,48 +330,107 @@ class RelateArticleFinderExtension extends Minz_Extension
             'model' => $model,
             'input' => array_column($items, 'text'),
         ]);
-        $ch = curl_init(rtrim($baseUrl, '/') . '/embeddings');
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_POST           => true,
-            CURLOPT_POSTFIELDS     => $payload,
-            CURLOPT_HTTPHEADER     => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $apiKey,
-            ],
-            CURLOPT_TIMEOUT        => 30,
-        ]);
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        $payloadSize = strlen($payload);
 
-        if ($response === false) {
-            Minz_Log::warning(json_encode(['event' => 'curl_error', 'method' => 'fetchEmbeddingsBatch']));
-            return ['deferred' => false, 'results' => []];
-        }
+        // Retry loop for transient network errors
+        $attempt = 0;
+        while ($attempt < $maxRetries) {
+            $attempt++;
 
-        $decoded = json_decode($response, true);
-        if ($httpCode === 429) {
-            return ['deferred' => true, 'results' => []];
-        }
+            $ch = curl_init(rtrim($baseUrl, '/') . '/embeddings');
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_POST           => true,
+                CURLOPT_POSTFIELDS     => $payload,
+                CURLOPT_HTTPHEADER     => [
+                    'Content-Type: application/json',
+                    'Authorization: Bearer ' . $apiKey,
+                ],
+                CURLOPT_TIMEOUT        => 120,
+            ]);
+            $response  = curl_exec($ch);
+            $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlError = curl_error($ch);
+            curl_close($ch);
 
-        if ($httpCode !== 200 || !isset($decoded['data']) || !is_array($decoded['data'])) {
-            Minz_Log::warning(json_encode(['event' => 'api_error', 'method' => 'fetchEmbeddingsBatch', 'http_code' => $httpCode]));
-            return ['deferred' => false, 'results' => []];
-        }
+            // Handle curl errors (network/TLS issues)
+            if ($response === false) {
+                $isRetryable = strpos($curlError, 'SSL') !== false ||
+                               strpos($curlError, 'TLS') !== false ||
+                               strpos($curlError, 'timeout') !== false ||
+                               strpos($curlError, 'Connection') !== false;
 
-        $results = [];
-        foreach ($items as $index => $item) {
-            if (!isset($decoded['data'][$index]['embedding']) || !is_array($decoded['data'][$index]['embedding'])) {
-                continue;
+                if ($isRetryable && $attempt < $maxRetries) {
+                    $backoff = pow(2, $attempt - 1); // 1s, 2s, 4s
+                    Minz_Log::warning(json_encode([
+                        'event' => 'curl_error_retry',
+                        'method' => 'fetchEmbeddingsBatch',
+                        'error' => $curlError,
+                        'attempt' => $attempt,
+                        'backoff_sec' => $backoff,
+                        'payload_size' => $payloadSize,
+                    ]));
+                    sleep($backoff);
+                    continue;
+                }
+
+                Minz_Log::warning(json_encode([
+                    'event' => 'curl_error',
+                    'method' => 'fetchEmbeddingsBatch',
+                    'error' => $curlError,
+                    'attempts' => $attempt,
+                    'payload_size' => $payloadSize,
+                ]));
+                return ['deferred' => false, 'results' => [], 'error' => 'network'];
             }
-            $results[] = [
-                'id'  => (int)$item['id'],
-                'vec' => $decoded['data'][$index]['embedding'],
-            ];
+
+            $decoded = json_decode($response, true);
+
+            // Handle rate limiting
+            if ($httpCode === 429) {
+                return ['deferred' => true, 'results' => []];
+            }
+
+            // Handle payload too large - signal caller to reduce chunk size
+            if ($httpCode === 413) {
+                Minz_Log::warning(json_encode([
+                    'event' => 'api_error_413',
+                    'method' => 'fetchEmbeddingsBatch',
+                    'http_code' => 413,
+                    'item_count' => count($items),
+                    'payload_size' => $payloadSize,
+                ]));
+                return ['deferred' => false, 'results' => [], 'error' => '413'];
+            }
+
+            // Handle other API errors
+            if ($httpCode !== 200 || !isset($decoded['data']) || !is_array($decoded['data'])) {
+                Minz_Log::warning(json_encode([
+                    'event' => 'api_error',
+                    'method' => 'fetchEmbeddingsBatch',
+                    'http_code' => $httpCode,
+                    'payload_size' => $payloadSize,
+                ]));
+                return ['deferred' => false, 'results' => [], 'error' => 'api'];
+            }
+
+            // Success - extract results
+            $results = [];
+            foreach ($items as $index => $item) {
+                if (!isset($decoded['data'][$index]['embedding']) || !is_array($decoded['data'][$index]['embedding'])) {
+                    continue;
+                }
+                $results[] = [
+                    'id'  => (int)$item['id'],
+                    'vec' => $decoded['data'][$index]['embedding'],
+                ];
+            }
+
+            return ['deferred' => false, 'results' => $results];
         }
 
-        return ['deferred' => false, 'results' => $results];
+        // Should not reach here, but just in case
+        return ['deferred' => false, 'results' => [], 'error' => 'max_retries'];
     }
 
     public function parseEmbeddingResponse(?array $response): ?array
@@ -421,7 +481,7 @@ class RelateArticleFinderExtension extends Minz_Extension
         $batch = [];
         foreach ($entries as $entry) {
             if (count($batch) >= $batchSize) {
-                break;
+                continue;
             }
             $id      = (int)$entry->id();
             $title   = $entry->title();
@@ -440,37 +500,129 @@ class RelateArticleFinderExtension extends Minz_Extension
             ];
         }
 
+        unset($entries);
+        Minz_Log::warning(json_encode(['event' => 'runBatch_candidates', 'batch_count' => count($batch), 'skipped' => $skipped]));
+
         if (empty($batch)) {
             return ['processed' => 0, 'skipped' => $skipped, 'deferred' => false];
         }
 
-        $result = $this->fetchEmbeddingsBatch($baseUrl, $apiKey, $model, $batch);
-        if (!empty($result['deferred'])) {
-            return ['processed' => 0, 'skipped' => $skipped, 'deferred' => true];
-        }
-
-        $hashById      = [];
-        $processedIds  = [];
+        // Dynamic chunking with adaptive size reduction on 413 errors
+        $hashById     = [];
+        $processedIds = [];
         foreach ($batch as $item) {
             $hashById[(int)$item['id']] = (string)$item['hash'];
         }
 
-        foreach ($result['results'] as $row) {
-            $id  = (int)$row['id'];
-            $vec = is_array($row['vec']) ? $row['vec'] : null;
-            if ($vec === null || !isset($hashById[$id])) {
-                continue;
+        // Process batch with dynamic chunk size adjustment
+        $remainingBatch = $batch;
+        $globalChunkIndex = 0;
+
+        while (!empty($remainingBatch)) {
+            // Start with chunk size 20, reduce on 413
+            $chunkSize = 20;
+            $chunkProcessed = false;
+
+            while (!$chunkProcessed && $chunkSize >= 1) {
+                $chunk = array_slice($remainingBatch, 0, $chunkSize);
+
+                Minz_Log::warning(json_encode([
+                    'event' => 'runBatch_chunk_attempt',
+                    'chunk_index' => $globalChunkIndex,
+                    'chunk_size' => $chunkSize,
+                    'remaining' => count($remainingBatch),
+                ]));
+
+                $result = $this->fetchEmbeddingsBatch($baseUrl, $apiKey, $model, $chunk);
+
+                // Handle rate limiting
+                if (!empty($result['deferred'])) {
+                    $deferred = true;
+                    Minz_Log::warning(json_encode([
+                        'event' => 'runBatch_rate_limited',
+                        'chunk_index' => $globalChunkIndex,
+                    ]));
+                    break 2; // Exit both loops
+                }
+
+                // Handle 413 - reduce chunk size and retry
+                if (isset($result['error']) && $result['error'] === '413') {
+                    $chunkSize = max(1, intval($chunkSize / 2));
+                    Minz_Log::warning(json_encode([
+                        'event' => 'runBatch_413_retry',
+                        'chunk_index' => $globalChunkIndex,
+                        'new_chunk_size' => $chunkSize,
+                    ]));
+                    continue; // Retry with smaller chunk
+                }
+
+                // Handle other errors - try single items if chunk > 1
+                if (empty($result['results']) && count($chunk) > 1 && !isset($result['error'])) {
+                    Minz_Log::warning(json_encode([
+                        'event' => 'runBatch_chunk_fallback',
+                        'chunk_index' => $globalChunkIndex,
+                        'fallback_count' => count($chunk),
+                    ]));
+
+                    // Try each item individually
+                    $rows = [];
+                    foreach ($chunk as $singleIndex => $singleItem) {
+                        $singleResult = $this->fetchEmbeddingsBatch($baseUrl, $apiKey, $model, [$singleItem]);
+                        if (!empty($singleResult['deferred'])) {
+                            $deferred = true;
+                            break 3; // Exit all loops
+                        }
+                        if (!empty($singleResult['results'])) {
+                            $rows = array_merge($rows, $singleResult['results']);
+                        }
+                    }
+                    $result['results'] = $rows;
+                }
+
+                // Success - process results
+                $rows = $result['results'] ?? [];
+                Minz_Log::warning(json_encode([
+                    'event' => 'runBatch_chunk_success',
+                    'chunk_index' => $globalChunkIndex,
+                    'chunk_size' => count($chunk),
+                    'result_count' => count($rows),
+                ]));
+
+                $chunkProcessed = true;
+                $remainingBatch = array_slice($remainingBatch, count($chunk));
+                $globalChunkIndex++;
+
+                // Save embeddings from this chunk
+                foreach ($rows as $row) {
+                    $id  = (int)$row['id'];
+                    $vec = is_array($row['vec']) ? $row['vec'] : null;
+                    if ($vec === null || !isset($hashById[$id])) {
+                        continue;
+                    }
+                    $this->saveEmbedding($id, $hashById[$id], $model, json_encode($vec));
+                    $processedIds[] = $id;
+                    $processed++;
+                }
             }
 
-            $this->saveEmbedding($id, $hashById[$id], $model, json_encode($vec));
-            $processedIds[] = $id;
-            $processed++;
+            // If we couldn't process even with chunk_size=1, skip this chunk
+            if (!$chunkProcessed) {
+                Minz_Log::warning(json_encode([
+                    'event' => 'runBatch_chunk_skip',
+                    'chunk_index' => $globalChunkIndex,
+                    'reason' => 'failed_at_size_1',
+                ]));
+                $remainingBatch = array_slice($remainingBatch, 1); // Skip first item
+                $globalChunkIndex++;
+            }
         }
 
         // Bulk recompute recommendations once after all embeddings saved (avoids O(n²) per-entry calls)
         if (!empty($processedIds)) {
             $this->recomputeRecommendationsBulk($processedIds);
         }
+
+        Minz_Log::warning(json_encode(['event' => 'runBatch_done', 'processed' => $processed, 'skipped' => $skipped, 'deferred' => $deferred]));
 
         return ['processed' => $processed, 'skipped' => $skipped, 'deferred' => $deferred];
     }
@@ -509,86 +661,127 @@ class RelateArticleFinderExtension extends Minz_Extension
         $this->replaceRecommendations($targetId, $topN);
     }
 
-    /**
-     * Recompute recommendations for multiple entries using a single getAllEmbeddings() fetch.
-     *
-     * @param int[] $targetIds
-     */
     public function recomputeRecommendationsBulk(array $targetIds): void
     {
-        $all = $this->getAllEmbeddings();
-        if (count($all) < 2) {
+        $db = $this->getDb();
+
+        $count = (int)$db->query('SELECT COUNT(*) FROM embeddings')->fetchColumn();
+        if ($count < 2) {
             return;
         }
 
-        $vectors = [];
-        foreach ($all as $row) {
-            $vectors[(int)$row['entry_id']] = json_decode($row['embedding'], true);
-        }
+        $entryDAO = FreshRSS_Factory::createEntryDao();
+        $feedDAO  = FreshRSS_Factory::createFeedDao();
 
-        // Collect all top-N results first, then batch-fetch metadata
-        $allTopN = [];  // [targetId => [rows]]
-        $neededIds = [];
+        // Process targets in small chunks to limit transient memory.
+        $targetChunks = array_chunk($targetIds, 20);
+        foreach ($targetChunks as $chunk) {
+            $allTopN   = [];
+            $neededIds = [];
 
-        foreach ($targetIds as $targetId) {
-            $targetVec = $vectors[$targetId] ?? null;
-            if ($targetVec === null) {
-                continue;
-            }
-
-            $scores = [];
-            foreach ($vectors as $id => $vec) {
-                if ($id === $targetId) {
+            foreach ($chunk as $targetId) {
+                $targetRow = $this->getEmbedding((int)$targetId);
+                if ($targetRow === null) {
                     continue;
                 }
-                $scores[] = [
-                    'related_entry_id' => $id,
-                    'score'            => $this->cosineSimilarity($targetVec, $vec),
-                ];
-            }
 
-            usort($scores, fn($a, $b) => $b['score'] <=> $a['score']);
-            $topN = array_slice($scores, 0, 10);
-            $allTopN[$targetId] = $topN;
-            foreach ($topN as $row) {
-                $neededIds[$row['related_entry_id']] = true;
-            }
-        }
+                $targetVec = json_decode((string)$targetRow['embedding'], true);
+                if (!is_array($targetVec) || empty($targetVec)) {
+                    continue;
+                }
 
-        // Batch-fetch metadata for all needed entry IDs in one pass
-        $metaCache = [];  // [entry_id => ['title','link','feed_name']]
-        if (!empty($neededIds)) {
-            try {
-                $entryDAO = FreshRSS_Factory::createEntryDao();
-                $feedDAO  = FreshRSS_Factory::createFeedDao();
-                foreach (array_keys($neededIds) as $eid) {
-                    $relEntry = $entryDAO->searchById((int)$eid);
-                    if ($relEntry !== null) {
-                        $feed = $feedDAO->searchById($relEntry->feedId());
-                        $metaCache[$eid] = [
-                            'title'     => $relEntry->title() ?? '',
-                            'link'      => $relEntry->link() ?? '',
-                            'feed_name' => $feed ? ($feed->name() ?? '') : '',
+                $topN = [];
+                $minScore = null;
+                $minIndex = null;
+
+                $stmt = $db->query('SELECT entry_id, embedding FROM embeddings');
+                while (($row = $stmt->fetch(PDO::FETCH_ASSOC)) !== false) {
+                    $id = (int)$row['entry_id'];
+                    if ($id === (int)$targetId) {
+                        continue;
+                    }
+
+                    $vec = json_decode((string)$row['embedding'], true);
+                    if (!is_array($vec) || empty($vec)) {
+                        continue;
+                    }
+
+                    $score = $this->cosineSimilarity($targetVec, $vec);
+
+                    if (count($topN) < 10) {
+                        $topN[] = [
+                            'related_entry_id' => $id,
+                            'score'            => $score,
                         ];
-                    } else {
-                        $metaCache[$eid] = ['title' => '', 'link' => '', 'feed_name' => ''];
+
+                        $idx = count($topN) - 1;
+                        if ($minScore === null || $score < $minScore) {
+                            $minScore = $score;
+                            $minIndex = $idx;
+                        }
+                    } elseif ($minScore !== null && $score > $minScore) {
+                        $topN[$minIndex] = [
+                            'related_entry_id' => $id,
+                            'score'            => $score,
+                        ];
+
+                        $minScore = $topN[0]['score'];
+                        $minIndex = 0;
+                        foreach ($topN as $idx => $item) {
+                            if ($item['score'] < $minScore) {
+                                $minScore = $item['score'];
+                                $minIndex = $idx;
+                            }
+                        }
                     }
                 }
-            } catch (Throwable $e) {
-                // Metadata fetch failed — store empty strings
-            }
-        }
+                $stmt->closeCursor();
+                unset($stmt);
 
-        // Now save recommendations with cached metadata
-        foreach ($allTopN as $targetId => $topN) {
-            foreach ($topN as &$row) {
-                $eid = $row['related_entry_id'];
-                $row['title']     = $metaCache[$eid]['title'] ?? '';
-                $row['link']      = $metaCache[$eid]['link'] ?? '';
-                $row['feed_name'] = $metaCache[$eid]['feed_name'] ?? '';
+                usort($topN, fn($a, $b) => $b['score'] <=> $a['score']);
+                $allTopN[$targetId] = $topN;
+                foreach ($topN as $scoreRow) {
+                    $neededIds[$scoreRow['related_entry_id']] = true;
+                }
+
+                unset($targetVec, $topN);
             }
-            unset($row);
-            $this->replaceRecommendations($targetId, $topN);
+
+            // Batch-fetch metadata for needed IDs
+            $metaCache = [];
+            if (!empty($neededIds)) {
+                try {
+                    foreach (array_keys($neededIds) as $eid) {
+                        $relEntry = $entryDAO->searchById((int)$eid);
+                        if ($relEntry !== null) {
+                            $feed = $feedDAO->searchById($relEntry->feedId());
+                            $metaCache[$eid] = [
+                                'title'     => $relEntry->title() ?? '',
+                                'link'      => $relEntry->link() ?? '',
+                                'feed_name' => $feed ? ($feed->name() ?? '') : '',
+                            ];
+                        } else {
+                            $metaCache[$eid] = ['title' => '', 'link' => '', 'feed_name' => ''];
+                        }
+                    }
+                } catch (Throwable $e) {
+                    // Metadata fetch failed — store empty strings
+                }
+            }
+
+            // Save recommendations for this chunk
+            foreach ($allTopN as $entryId => $topN) {
+                foreach ($topN as &$scoreRow) {
+                    $eid = $scoreRow['related_entry_id'];
+                    $scoreRow['title']     = $metaCache[$eid]['title'] ?? '';
+                    $scoreRow['link']      = $metaCache[$eid]['link'] ?? '';
+                    $scoreRow['feed_name'] = $metaCache[$eid]['feed_name'] ?? '';
+                }
+                unset($scoreRow);
+                $this->replaceRecommendations((int)$entryId, $topN);
+            }
+
+            unset($allTopN, $neededIds, $metaCache);
         }
     }
 
